@@ -90,7 +90,7 @@ def main():
     args = ap.parse_args()
 
     random.seed(args.seed); np.random.seed(args.seed); torch.manual_seed(args.seed)
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
     root, out = Path(args.data), Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 
@@ -109,7 +109,7 @@ def main():
     for p in params:
         p.requires_grad_(True)
     opt = torch.optim.Adam(params, lr=args.lr)
-    scaler = torch.cuda.amp.GradScaler(enabled=(device == "cuda"))
+    scaler = torch.cuda.amp.GradScaler(enabled=(device.startswith("cuda")))
     t0, step, epoch, losses = time.time(), 0, 0, []
     done = False
     while not done:
@@ -120,7 +120,7 @@ def main():
             idx = order[i:i + args.batch]
             mix = torch.from_numpy(tr_noisy[idx]).to(device)
             ref = torch.from_numpy(tr_clean[idx]).to(device)
-            with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=(device == "cuda")):
+            with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=(device.startswith("cuda"))):
                 est = forward(mods, mix)
             loss = neg_si_snr(est.float(), ref)
             if not torch.isfinite(loss):
