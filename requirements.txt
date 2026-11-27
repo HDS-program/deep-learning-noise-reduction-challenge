@@ -1,0 +1,9 @@
+# Python 3.10 이상 (Google Colab, Python 3.13에서 검증)
+torch>=2.1
+torchaudio>=2.1
+clearvoice==0.1.2
+speechbrain==1.1.2
+numpy
+scipy
+soundfile
+huggingface_hub
