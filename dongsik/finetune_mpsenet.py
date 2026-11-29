@@ -64,12 +64,18 @@ def rms_norm(noisy):
     return torch.sqrt(noisy.shape[1] / (noisy.pow(2).sum(1, keepdim=True) + 1e-12))
 
 
-def enhance(model, noisy, h):
-    """noisy [B, T] (원래 크기) -> 복원 [B, T] (원래 크기로 되돌림)"""
-    k = rms_norm(noisy)
-    mag, pha, _ = mag_pha_stft(noisy * k, h)
-    mag_g, pha_g, _ = model(mag, pha)
-    return mag_pha_istft(mag_g, pha_g, h, noisy.shape[1]) / k
+def enhance(model, noisy, h, shifts=(0,)):
+    """noisy [B, T] (원래 크기) -> 복원 [B, T] (원래 크기로 되돌림).
+    shifts: 시간 이동 평균(TTA). 입력 앞에 s샘플을 덧대 STFT 프레임 위치를 바꿔 처리한 뒤 되돌려 평균"""
+    T = noisy.shape[1]
+    outs = []
+    for sft in shifts:
+        x = F.pad(noisy, (sft, 0)) if sft else noisy
+        k = rms_norm(x)
+        mag, pha, _ = mag_pha_stft(x * k, h)
+        mag_g, pha_g, _ = model(mag, pha)
+        outs.append((mag_pha_istft(mag_g, pha_g, h, x.shape[1]) / k)[:, sft:sft + T])
+    return torch.stack(outs).mean(0)
 
 
 def load_split(root, split):
@@ -87,12 +93,12 @@ def safe_pesq(c, e):
 
 
 @torch.no_grad()
-def evaluate(model, noisy, clean, h, device, batch=1):
+def evaluate(model, noisy, clean, h, device, batch=1, shifts=(0,)):
     model.eval()
     pesqs, snrs = [], []
     for i in range(0, len(noisy), batch):
         # 원본 MP-SENet은 어텐션이 (배치×주파수) 축을 순서로 보므로, 원본 추론처럼 파일 하나씩 처리
-        est = enhance(model, torch.from_numpy(noisy[i:i + batch]).to(device), h).cpu().numpy().astype(np.float64)
+        est = enhance(model, torch.from_numpy(noisy[i:i + batch]).to(device), h, shifts).cpu().numpy().astype(np.float64)
         for c, e in zip(clean[i:i + batch].astype(np.float64), est):
             p = safe_pesq(c, e)
             pesqs.append(np.nan if p is None else p)
@@ -113,6 +119,8 @@ def main():
     ap.add_argument("--segment", type=int, default=32000, help="학습 구간 길이(샘플), 원 논문 2초")
     ap.add_argument("--holdout", default="", help="학습에서 뺄 잡음 종류(쉼표 구분)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--metric_w", type=float, default=0.05, help="PESQ 판별기(metric) 손실 비중. 원 논문 0.05")
+    ap.add_argument("--tta", type=int, default=1, help="평가 시 시간 이동 평균 횟수 (hop을 이만큼 나눈 간격으로 이동)")
     args = ap.parse_args()
 
     random.seed(args.seed); np.random.seed(args.seed); torch.manual_seed(args.seed)
@@ -120,6 +128,7 @@ def main():
     root, out = Path(args.data), Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     h = AttrDict(json.loads((Path(args.ckpt).parent / "config.json").read_text()))
+    shifts = tuple(round(k * h.hop_size / args.tta) for k in range(args.tta))
 
     print("데이터 읽는 중...", flush=True)
     tr_df, tr_noisy, tr_clean = load_split(root, "train")
@@ -141,9 +150,10 @@ def main():
             line += f"  | 제외 잡음 PESQ {np.nanmean(p[held]):.4f}  나머지 PESQ {np.nanmean(p[~held]):.4f}"
         print(line, flush=True)
 
-    p0, s0 = evaluate(model, va_noisy, va_clean, h, device)
+    p0, s0 = evaluate(model, va_noisy, va_clean, h, device, shifts=shifts)
     report("학습 전 zero-shot", p0, s0)
-    result = {"ckpt": Path(args.ckpt).name, "holdout": holdout, "lr": args.lr, "batch": args.batch,
+    result = {"ckpt": str(args.ckpt), "holdout": holdout, "lr": args.lr, "batch": args.batch,
+              "metric_w": args.metric_w, "tta": args.tta,
               "segment": args.segment, "seed": args.seed, "train_pairs": int(len(tr_noisy)),
               "zero_shot": {"pesq_wb": round(float(np.nanmean(p0)), 4), "snr_db": round(float(np.mean(s0)), 2)},
               "epochs": []}
@@ -188,7 +198,7 @@ def main():
                 ip, gd, iaf = phase_losses(c_pha, pha_g)
                 loss_g = (F.mse_loss(c_mag, mag_g) * 0.9 + (ip + gd + iaf) * 0.3
                           + F.mse_loss(c_com, com_g) * 2 * 0.1 + F.mse_loss(com_g, com_hat) * 2 * 0.1
-                          + F.mse_loss(disc(c_mag, mag_hat).flatten(), one) * 0.05
+                          + F.mse_loss(disc(c_mag, mag_hat).flatten(), one) * args.metric_w
                           + F.l1_loss(clean, audio_g) * 0.2)
                 if not torch.isfinite(loss_g):
                     continue
@@ -204,7 +214,7 @@ def main():
                     stop = True
                     break
 
-            p, s = evaluate(model, va_noisy, va_clean, h, device)
+            p, s = evaluate(model, va_noisy, va_clean, h, device, shifts=shifts)
             report(f"epoch {epoch} ({step}스텝, {(time.time() - t0) / 60:.1f}분)", p, s)
             result["epochs"].append({"epoch": epoch, "steps": step, "pesq_wb": round(float(np.nanmean(p)), 4),
                                      "snr_db": round(float(np.mean(s)), 2)})
