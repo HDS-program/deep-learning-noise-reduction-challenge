@@ -87,10 +87,11 @@ def safe_pesq(c, e):
 
 
 @torch.no_grad()
-def evaluate(model, noisy, clean, h, device, batch=8):
+def evaluate(model, noisy, clean, h, device, batch=1):
     model.eval()
     pesqs, snrs = [], []
     for i in range(0, len(noisy), batch):
+        # 원본 MP-SENet은 어텐션이 (배치×주파수) 축을 순서로 보므로, 원본 추론처럼 파일 하나씩 처리
         est = enhance(model, torch.from_numpy(noisy[i:i + batch]).to(device), h).cpu().numpy().astype(np.float64)
         for c, e in zip(clean[i:i + batch].astype(np.float64), est):
             p = safe_pesq(c, e)
@@ -107,7 +108,8 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--minutes", type=float, default=40.0, help="학습 시간 상한(분). 0이면 zero-shot 평가만")
     ap.add_argument("--lr", type=float, default=1e-4)
-    ap.add_argument("--batch", type=int, default=4)
+    ap.add_argument("--batch", type=int, default=2,
+                    help="원본 어텐션이 배치 축까지 섞어 계산해 메모리가 배치 제곱으로 늘어남. T4 기준 2 권장")
     ap.add_argument("--segment", type=int, default=32000, help="학습 구간 길이(샘플), 원 논문 2초")
     ap.add_argument("--holdout", default="", help="학습에서 뺄 잡음 종류(쉼표 구분)")
     ap.add_argument("--seed", type=int, default=0)
