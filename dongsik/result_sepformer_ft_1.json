@@ -1,0 +1,13 @@
+{
+  "experiment": "SepFormer DNS4 fine-tuning on Train (SI-SNR)",
+  "train_pairs": 1296,
+  "validation_pairs": 164,
+  "lr": 1e-05,
+  "batch": 2,
+  "seed": 0,
+  "steps": 715,
+  "epochs_started": 2,
+  "train_minutes": 13.6,
+  "zero_shot": {"pesq_wb": 2.3208, "snr_db": 15.82},
+  "finetuned": {"pesq_wb": 2.3798, "snr_db": 16.86}
+}

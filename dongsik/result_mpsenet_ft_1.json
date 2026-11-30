@@ -1,0 +1,15 @@
+{
+  "experiment": "MP-SENet (DNS pretrained) fine-tuning on Train",
+  "ckpt": "g_best_dns",
+  "lr": 5e-05, "batch": 2, "segment": 32000, "seed": 0, "metric_w": 0.05, "train_pairs": 1296,
+  "zero_shot_vb": {"pesq_wb": 1.7914, "snr_db": 10.99},
+  "zero_shot": {"pesq_wb": 3.1757, "snr_db": 18.23},
+  "epochs": [
+    {"epoch": 1, "steps": 648, "pesq_wb": 3.2283, "snr_db": 19.42},
+    {"epoch": 2, "steps": 1296, "pesq_wb": 3.1905, "snr_db": 19.42},
+    {"epoch": 3, "steps": 1944, "pesq_wb": 3.2307, "snr_db": 19.46},
+    {"epoch": 4, "steps": 1945, "pesq_wb": 3.232, "snr_db": 19.47}
+  ],
+  "best": {"epoch": 4, "pesq_wb": 3.232, "snr_db": 19.47},
+  "train_minutes": 40.9
+}

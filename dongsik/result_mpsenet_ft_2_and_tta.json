@@ -1,0 +1,14 @@
+{
+  "tta4_on_ft_1": {"ckpt": "mpsenet_ft_1/g_finetuned", "tta": 4, "pesq_wb": 3.2480, "snr_db": 19.61},
+  "ft_2": {
+    "start": "mpsenet_ft_1/g_finetuned", "lr": 2e-05, "metric_w": 0.3, "batch": 2, "minutes": 40,
+    "start_score": {"pesq_wb": 3.2320, "snr_db": 19.47},
+    "epochs": [
+      {"epoch": 1, "steps": 648, "pesq_wb": 3.2358, "snr_db": 19.49},
+      {"epoch": 2, "steps": 1296, "pesq_wb": 3.1944, "snr_db": 19.39},
+      {"epoch": 3, "steps": 1944, "pesq_wb": 3.2209, "snr_db": 19.26},
+      {"epoch": 4, "steps": 1945, "pesq_wb": 3.2214, "snr_db": 19.26}
+    ],
+    "best": {"epoch": 1, "pesq_wb": 3.2358, "snr_db": 19.49}
+  }
+}
