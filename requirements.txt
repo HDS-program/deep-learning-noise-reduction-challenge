@@ -7,3 +7,6 @@ numpy
 scipy
 soundfile
 huggingface_hub
+pesq
+joblib
+matplotlib
