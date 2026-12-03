@@ -1,8 +1,9 @@
 # 10조 신호등 · 2차 챌린지 (딥러닝 음성 잡음 제거)
 
 - 팀: 10조 신호등 (한동식, 신효찬)
-- 제출 회차: 1회차 (최초 제출)
-- 제출 버전: 태그 `submission-1` (커밋 해시는 제출 글에 기재)
+- 제출 회차: 3회차
+- 제출 버전: 브랜치 `hyo-1213257`, 태그는 제출 글에 기재
+- 구성 C: 사전학습 모델 5개 앙상블 + 직접 학습한 보정 신경망 3개
 
 ## 설치
 
@@ -11,7 +12,7 @@ pip install -r requirements.txt
 ```
 
 - clearvoice가 numpy<2를 요구해 설치 시 numpy 1.26이 함께 설치됩니다. Python 3.13에서는 numpy를 소스에서 빌드하므로 몇 분 걸릴 수 있습니다.
-- 모델 가중치는 Git LFS로 올라가 있습니다. 내려받은 뒤 `git lfs pull`로 실제 파일(수십~수백 MB)이 받아졌는지 확인해 주세요.
+- 사전학습 모델 가중치는 Git LFS로 올라가 있습니다. 내려받은 뒤 `git lfs pull`로 실제 파일(수십~수백 MB)이 받아졌는지 확인해 주세요.
 
 ## 추론 실행
 
@@ -26,16 +27,31 @@ python denoise.py
 - 실행 중 추가 다운로드는 하지 않습니다(HF_HUB_OFFLINE=1). 모든 가중치가 저장소에 포함되어 있습니다.
 - 출력은 입력과 같은 표본률·채널 수·표본 수·WAV 형식을 유지합니다.
 
-## 처리 과정 (구성 B)
+## 처리 과정 (구성 C)
 
-1. 사전학습 딥러닝 모델 4개로 각각 잡음 제거 (Train으로 추가 학습하지 않음)
-   - MossFormerGAN_SE_16K: 원래 입력과 부호를 뒤집은 입력의 결과 평균 (테스트 시 증강)
+입력 noisy만 사용하며, 정답(clean) 음성은 쓰지 않습니다.
+
+1. 사전학습 딥러닝 모델 5개로 각각 잡음 제거 (모두 추가 학습하지 않음)
+   - MossFormerGAN_SE_16K: 원래 입력과 부호를 뒤집은 입력의 결과 평균
    - FRCRN_SE_16K
    - MossFormer2_SE_48K: 16 kHz → 48 kHz로 바꿔 처리한 뒤 16 kHz로 되돌림
    - SepFormer (DNS4)
-2. 각 출력을 입력 파형 방향으로 최소제곱 투영해 크기·부호 보정 (입력만 사용)
-3. 가중 평균 0.65 / 0.10 / 0.20 / 0.05 후 다시 투영. 비율은 Train 240개(무작위, seed 0)에서 60가지 조합을 비교해 정함
-4. 고역 선반 필터: 2.5 kHz 이하 0 dB → 3.5 kHz 이상 -10 dB (FIR 513탭, 위상 지연 없음). Train과 Validation에서 모두 오르는 것을 확인
+   - MP-SENet 공식 DNS 가중치: 입력 RMS를 1로 맞춰 처리한 뒤 되돌림
+2. 각 출력을 입력 파형 방향으로 최소제곱 투영해 크기·부호 보정
+3. 앙상블
+   - 4개 앙상블: MossFormerGAN 0.65 / FRCRN 0.10 / SepFormer 0.05 / MossFormer2 0.20 가중 평균 후 투영
+   - 5개 앙상블: 4개 앙상블과 MP-SENet을 0.5 : 0.5로 섞고 투영 (비율은 Train 300개로 정함)
+4. 보정 신경망 (Train과 늘린 데이터로 직접 학습, 미분 가능한 PESQ 손실)
+   - 입력: noisy·모델 출력·앙상블의 로그 크기 스펙트로그램(STFT 512/128, Hann)과 파일 평균 스펙트럼
+   - 2D CNN이 칸별 이득(0~2)을 내고, 앙상블 스펙트럼에 곱함
+   - 입력 6채널 신경망(`postnet_v2*`, 모델 4개 + 4개 앙상블)과 입력 7채널 신경망(`postnet_v3*`, 모델 5개 + 5개 앙상블)
+   - 같은 종류끼리 평균한 뒤 두 종류를 반반 평균하고 마지막에 다시 투영
+5. 입력과 같은 표본률·채널 수·표본 수·WAV 형식으로 저장
+
+### 보정 신경망 학습
+- 손실: 미분 가능한 PESQ(torch-pesq) + 0.1 × 압축 크기 MSE
+- 학습 데이터: Train, Train 잡음을 다른 음성에 다시 섞은 데이터(v2aug), ESC-50 외부 잡음(v3)
+- 일반화 확인: Train 잡음 8종류(528개)를 학습에서 빼고 그 종류로만 시험했을 때도 3.28 → 3.82로 오름
 
 ## 모델과 가중치 경로
 
@@ -45,18 +61,30 @@ python denoise.py
 | FRCRN_SE_16K | checkpoints/FRCRN_SE_16K/ | huggingface.co/alibabasglab/FRCRN_SE_16K | Apache-2.0 |
 | MossFormer2_SE_48K | checkpoints/MossFormer2_SE_48K/ | huggingface.co/alibabasglab/MossFormer2_SE_48K | Apache-2.0 |
 | SepFormer DNS4 | pretrained/sepformer-dns4-16k/ | SpeechBrain, huggingface.co/speechbrain/sepformer-dns4-16k-enhancement | Apache-2.0 |
+| MP-SENet (DNS) | mpsenet/best_ckpt/g_best_dns | github.com/yxlu-0102/MP-SENet (Lu 외, Interspeech 2023) | MIT |
+| 보정 신경망 3개 | weights/postnet_v2_seed0.pt, postnet_v2aug_seed0.pt, postnet_v3_seed0.pt | 직접 학습 | - |
 
 - 패키지: clearvoice 0.1.2 (github.com/modelscope/ClearerVoice-Studio), speechbrain 1.1.2
 - MossFormerGAN 폴더의 판별기 가중치(학습 전용)는 추론에 쓰이지 않아 제외했습니다.
+- MP-SENet 모델 코드는 원본 그대로 `mpsenet/`에 두었습니다(`mpsenet/LICENSE`, `SOURCE.md`).
 
-## Validation 결과 (164개, 제출 방식 그대로 실행)
+## Validation 결과 (164개, PESQ-WB)
 
-| 구성 | PESQ-WB | SNR (dB) |
+| 구성 | Validation | 히든 |
 |---|---|---|
-| 잡음 입력 | 1.3947 | 9.63 |
-| 예제 CNN (배포 가중치) | 1.6922 | 13.06 |
-| MossFormerGAN_SE_16K 단독 | 3.1352 | 18.91 |
-| 앙상블 (구성 A, `--mode A`) | 3.2105 | 18.85 |
-| **앙상블 + 고역 선반 필터 (구성 B, 제출)** | **3.2742** | **17.29** |
+| 잡음 입력 | 1.3947 | - |
+| 예제 CNN (배포 가중치) | 1.6922 | - |
+| 1회차: 사전학습 4개 앙상블 + 고역 선반 필터 (`submission-1`) | 3.2742 | 2.9092 |
+| 2회차: MP-SENet 미세조정 + 학습 전후 가중치 앙상블 (`submission-2`) | 3.3047 | 2.8575 |
+| 4개 앙상블 → MP-SENet 추가 5개 앙상블 | 3.21 → 3.29 | - |
+| 보정 신경망 v2 | 3.8337 | - |
+| 보정 신경망 v2aug | 3.8466 | - |
+| 보정 신경망 v3 (MP-SENet 입력, ESC-50 추가) | 3.8694 | - |
+| **3회차 구성 C: 세 신경망 평균 (제출)** | **3.8825** | - |
 
-검증 환경: Google Colab (T4 GPU, Python 3.13), torch 2.14.1, clearvoice 0.1.2, speechbrain 1.1.2.
+검증 환경: Google Colab (T4 GPU, Python 3.13), clearvoice 0.1.2, speechbrain 1.1.2. 코랩 CPU에서 제출 코드를 Validation 10개에 처음부터 실행해 저장된 결과와 일치함(PESQ 3.8087 대 3.8090)을 확인했습니다.
+
+## 참고
+- PESQ를 직접 최적화하면 지표만 좋아지고 실제 음질은 덜 좋아질 수 있습니다(Goodhart의 법칙, arXiv:2406.03460).
+- 외부 잡음 데이터: K. J. Piczak, "ESC: Dataset for Environmental Sound Classification," ACM MM 2015 (CC BY-NC)
+- 미분 가능한 PESQ: github.com/audiolabs/torch-pesq
