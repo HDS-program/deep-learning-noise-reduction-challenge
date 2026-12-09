@@ -1,9 +1,9 @@
 # 10조 신호등 · 2차 챌린지 (딥러닝 음성 잡음 제거)
 
 - 팀: 10조 신호등 (한동식, 신효찬)
-- 제출 회차: 3회차
+- 제출 회차: 4회차
 - 제출 버전: 브랜치 `hyo-1213257`, 태그는 제출 글에 기재
-- 구성 C: 사전학습 모델 5개 앙상블 + 직접 학습한 보정 신경망 3개
+- 구성 C9: 사전학습 모델 5개 앙상블 + 직접 학습한 보정 신경망 6개 (CNN + 시간·주파수 양방향 GRU)
 
 ## 설치
 
@@ -12,7 +12,7 @@ pip install -r requirements.txt
 ```
 
 - clearvoice가 numpy<2를 요구해 설치 시 numpy 1.26이 함께 설치됩니다. Python 3.13에서는 numpy를 소스에서 빌드하므로 몇 분 걸릴 수 있습니다.
-- 사전학습 모델 가중치는 Git LFS로 올라가 있습니다. 내려받은 뒤 `git lfs pull`로 실제 파일(수십~수백 MB)이 받아졌는지 확인해 주세요.
+- 사전학습 모델 가중치는 Git LFS로 올라가 있습니다. 내려받은 뒤 `git lfs pull`로 실제 파일(수십~수백 MB)이 받아졌는지 확인해 주세요. 보정 신경망 가중치(`weights/`, 각 1.1 MB)는 일반 git 파일입니다.
 
 ## 추론 실행
 
@@ -26,8 +26,9 @@ python denoise.py
 - CPU 강제: `--device cpu` (기본은 GPU가 있으면 GPU)
 - 실행 중 추가 다운로드는 하지 않습니다(HF_HUB_OFFLINE=1). 모든 가중치가 저장소에 포함되어 있습니다.
 - 출력은 입력과 같은 표본률·채널 수·표본 수·WAV 형식을 유지합니다.
+- 실행 시간 참고: T4 GPU에서 Validation 164개(3초) 약 11분
 
-## 처리 과정 (구성 C)
+## 처리 과정 (구성 C9)
 
 입력 noisy만 사용하며, 정답(clean) 음성은 쓰지 않습니다.
 
@@ -41,17 +42,18 @@ python denoise.py
 3. 앙상블
    - 4개 앙상블: MossFormerGAN 0.65 / FRCRN 0.10 / SepFormer 0.05 / MossFormer2 0.20 가중 평균 후 투영
    - 5개 앙상블: 4개 앙상블과 MP-SENet을 0.5 : 0.5로 섞고 투영 (비율은 Train 300개로 정함)
-4. 보정 신경망 (Train과 늘린 데이터로 직접 학습, 미분 가능한 PESQ 손실)
-   - 입력: noisy·모델 출력·앙상블의 로그 크기 스펙트로그램(STFT 512/128, Hann)과 파일 평균 스펙트럼
-   - 2D CNN이 칸별 이득(0~2)을 내고, 앙상블 스펙트럼에 곱함
-   - 입력 6채널 신경망(`postnet_v2*`, 모델 4개 + 4개 앙상블)과 입력 7채널 신경망(`postnet_v3*`, 모델 5개 + 5개 앙상블)
-   - 같은 종류끼리 평균한 뒤 두 종류를 반반 평균하고 마지막에 다시 투영
+4. 보정 신경망 6개 (Train과 늘린 데이터로 직접 학습, 미분 가능한 PESQ 손실)
+   - 입력(7채널): noisy·모델 5개 출력·5개 앙상블의 로그 크기 스펙트로그램(STFT 512/128, Hann) + 파일 평균 스펙트럼 + 주파수 위치
+   - 구조: 팽창 2D CNN 7층(64채널) → 주파수 칸마다 시간 축 양방향 GRU(잔차) → 프레임마다 주파수 축 양방향 GRU(잔차) → 칸별 이득(0~2). 신경망 하나당 파라미터 268,930개
+   - 이득을 5개 앙상블 스펙트럼에 곱해 복원하고, 6개 신경망(seed만 다름)의 출력을 평균한 뒤 마지막에 다시 투영
+   - GRU를 붙인 이유: CNN의 시간 수용 범위는 앞뒤 약 0.25초인데, 시간 축 GRU는 3초 전체(앞뒤 모두)를 보고 잡음이 계속 깔리는지·말소리가 어디 있는지 판단함
 5. 입력과 같은 표본률·채널 수·표본 수·WAV 형식으로 저장
 
 ### 보정 신경망 학습
-- 손실: 미분 가능한 PESQ(torch-pesq) + 0.1 × 압축 크기 MSE
-- 학습 데이터: Train, Train 잡음을 다른 음성에 다시 섞은 데이터(v2aug), ESC-50 외부 잡음(v3)
-- 일반화 확인: Train 잡음 8종류(528개)를 학습에서 빼고 그 종류로만 시험했을 때도 3.28 → 3.82로 오름
+- 손실: 미분 가능한 PESQ(torch-pesq)만 사용 (크기 MSE 비중을 0.3 → 0.1 → 0.03 → 0.01 → 0으로 낮출수록 처음 보는 잡음·외부 잡음 점수가 함께 오름)
+- 학습 데이터 3,888쌍: Train 1,296 + Train 잡음을 다른 음성에 다시 섞은 1,296 + ESC-50 외부 잡음 1,296
+- 설정: 무작위 250프레임(약 2초) 자르기, 배치 16, Adam 1e-3 코사인 감쇠, 60 epoch, 반정밀도(AMP), seed 7~12
+- 구성 선택 기준: Validation만 보지 않고 (1) Train 잡음 8종류와 비슷한 ESC 종류를 학습에서 빼고 그 종류로만 시험, (2) 학습에 전혀 쓰지 않은 DEMAND 외부 잡음 17개 환경 + Validation 음성 328쌍으로 시험해서, 둘 다 오를 때만 채택
 
 ## 모델과 가중치 경로
 
@@ -62,29 +64,33 @@ python denoise.py
 | MossFormer2_SE_48K | checkpoints/MossFormer2_SE_48K/ | huggingface.co/alibabasglab/MossFormer2_SE_48K | Apache-2.0 |
 | SepFormer DNS4 | pretrained/sepformer-dns4-16k/ | SpeechBrain, huggingface.co/speechbrain/sepformer-dns4-16k-enhancement | Apache-2.0 |
 | MP-SENet (DNS) | mpsenet/best_ckpt/g_best_dns | github.com/yxlu-0102/MP-SENet (Lu 외, Interspeech 2023) | MIT |
-| 보정 신경망 3개 | weights/postnet_v2_seed0.pt, postnet_v2aug_seed0.pt, postnet_v3_seed0.pt | 직접 학습 | - |
+| 보정 신경망 6개 | weights/postnet_g1_seed7.pt ~ postnet_g6_seed12.pt | 직접 학습 | - |
 
 - 패키지: clearvoice 0.1.2 (github.com/modelscope/ClearerVoice-Studio), speechbrain 1.1.2
 - MossFormerGAN 폴더의 판별기 가중치(학습 전용)는 추론에 쓰이지 않아 제외했습니다.
 - MP-SENet 모델 코드는 원본 그대로 `mpsenet/`에 두었습니다(`mpsenet/LICENSE`, `SOURCE.md`).
 
-## Validation 결과 (164개, PESQ-WB)
+## 결과 (PESQ-WB)
 
-| 구성 | Validation | 히든 |
-|---|---|---|
-| 잡음 입력 | 1.3947 | - |
-| 예제 CNN (배포 가중치) | 1.6922 | - |
-| 1회차: 사전학습 4개 앙상블 + 고역 선반 필터 (`submission-1`) | 3.2742 | 2.9092 |
-| 2회차: MP-SENet 미세조정 + 학습 전후 가중치 앙상블 (`submission-2`) | 3.3047 | 2.8575 |
-| 4개 앙상블 → MP-SENet 추가 5개 앙상블 | 3.21 → 3.29 | - |
-| 보정 신경망 v2 | 3.8337 | - |
-| 보정 신경망 v2aug | 3.8466 | - |
-| 보정 신경망 v3 (MP-SENet 입력, ESC-50 추가) | 3.8694 | - |
-| **3회차 구성 C: 세 신경망 평균 (제출)** | **3.8825** | - |
+| 구성 | Validation 164개 | DEMAND 외부 잡음 328쌍 | 히든 |
+|---|---|---|---|
+| 잡음 입력 | 1.3947 | 1.5365 | - |
+| 예제 CNN (배포 가중치) | 1.6922 | - | - |
+| 1회차: 사전학습 4개 앙상블 + 고역 선반 필터 (`submission-1`) | 3.2742 | - | 2.9092 |
+| 2회차: MP-SENet 미세조정 + 학습 전후 가중치 앙상블 (`submission-2`) | 3.3047 | - | 2.8575 |
+| 사전학습 5개 앙상블 (보정 전) | 3.2881 | 2.9111 | - |
+| 3회차 구성 C: CNN 보정 신경망 3개 (`submission-3b`) | 3.8825 | 3.6037 | 3.6799 |
+| CNN 64채널 4개, PESQ 손실만 | 3.9090 | 3.6367 | - |
+| GRU 2개 0.85 + CNN 4개 0.15 | 3.9487 | 3.6832 | - |
+| GRU 4개 평균 | 3.9588 | 3.6894 | - |
+| **4회차 구성 C9: GRU 6개 평균 (제출)** | **3.9607** | **3.6944** | - |
 
-검증 환경: Google Colab (T4 GPU, Python 3.13), clearvoice 0.1.2, speechbrain 1.1.2. 코랩 CPU에서 제출 코드를 Validation 10개에 처음부터 실행해 저장된 결과와 일치함(PESQ 3.8087 대 3.8090)을 확인했습니다.
+- 버린 시도(위 두 시험에서 오르지 않음): 위상 보정 신경망, 합성 유색 잡음 추가, ZipEnhancer 입력 추가, 웅성거림 데이터, 3초 전체 학습, GRU 2묶음·은닉 2배, 칸마다 모델 섞기, 90 epoch 학습(Validation은 그대로인데 외부 잡음 −0.03, 과적합)
+
+검증 환경: Kaggle (T4 GPU, Python 3.13), clearvoice 0.1.2, speechbrain 1.1.2. 3회차 제출본(09d31fb)을 새로 받아 `denoise.py`와 `weights/`만 C9로 바꾼 뒤 Validation 164개를 처음부터 실행해 3.9603을 얻었습니다(학습 환경 값 3.9607).
 
 ## 참고
 - PESQ를 직접 최적화하면 지표만 좋아지고 실제 음질은 덜 좋아질 수 있습니다(Goodhart의 법칙, arXiv:2406.03460).
-- 외부 잡음 데이터: K. J. Piczak, "ESC: Dataset for Environmental Sound Classification," ACM MM 2015 (CC BY-NC)
+- 외부 잡음 데이터(학습): K. J. Piczak, "ESC: Dataset for Environmental Sound Classification," ACM MM 2015 (CC BY-NC)
+- 외부 잡음 데이터(시험 전용, 학습에 쓰지 않음): J. Thiemann, N. Ito, E. Vincent, "The Diverse Environments Multi-channel Acoustic Noise Database (DEMAND): A database of multichannel environmental noise recordings," Proc. Meetings on Acoustics 19 (ICA 2013), Zenodo 1227121 (CC BY-SA 3.0)
 - 미분 가능한 PESQ: github.com/audiolabs/torch-pesq
