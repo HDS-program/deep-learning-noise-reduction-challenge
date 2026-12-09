@@ -1,4 +1,4 @@
-"""10조 신호등 · 2차 챌린지 추론 코드 (구성 C v3: 사전학습 모델 5개 앙상블 + 직접 학습한 보정 신경망 3개)
+"""10조 신호등 · 2차 챌린지 추론 코드 (구성 C9: 사전학습 모델 5개 앙상블 + 직접 학습한 보정 신경망 6개)
 
 input/ 의 모든 WAV를 읽어 잡음을 제거하고 output/ 바로 아래에 같은 파일명으로 저장합니다.
 
@@ -15,8 +15,9 @@ input/ 의 모든 WAV를 읽어 잡음을 제거하고 output/ 바로 아래에 
    - 5개 앙상블: 4개 앙상블과 MP-SENet을 0.5 : 0.5로 섞고 투영 (비율은 Train으로 정함)
 4. 보정 신경망(우리가 Train + 늘린 데이터로 학습, PESQ 손실): noisy·모델 출력·앙상블의 로그 크기 스펙트로그램
    (STFT 512/128, Hann)과 파일 평균 스펙트럼 → 2D CNN → 칸별 이득(0~2)을 앙상블 스펙트럼에 곱함
-   - 입력 6채널 신경망(postnet_v2*, 모델 4개 + 4개 앙상블)과 입력 7채널 신경망(postnet_v3*, 모델 5개 + 5개 앙상블)
-   - 같은 종류끼리 평균한 뒤 두 종류를 반반 평균하고 마지막에 다시 투영
+   - 입력 7채널 신경망 postnet_g1~g6(모델 5개 + 5개 앙상블, 64채널 CNN 뒤에 시간 축·주파수 축 양방향 GRU) 6개의 출력을
+     평균하고 마지막에 다시 투영
+   - (입력 6채널 신경망 postnet_v2* 를 weights/에 넣으면 GROUP7_WEIGHT 비율로 섞을 수 있으나 C6에서는 쓰지 않음)
 5. 입력과 같은 표본률·채널 수·표본 수·WAV 형식으로 저장
 
 모든 가중치는 저장소의 checkpoints/, pretrained/, mpsenet/best_ckpt/, weights/ 에 포함되어 있으며 실행 중 다운로드하지 않습니다.
@@ -45,15 +46,19 @@ SEPFORMER_DIR = ROOT / "pretrained" / "sepformer-dns4-16k"
 POSTNET_DIR = ROOT / "weights"
 MPSENET_DIR = ROOT / "mpsenet"          # MP-SENet 원본 코드(MIT) + 공식 DNS 가중치
 MP_RATIO = 0.5                          # 5개 앙상블에서 MP-SENet 비율 (Train 300개로 정함)
+GROUP7_WEIGHT = 1.0                     # 12/4 C6: weights/에 7채널(64채널) v8·v9·v10·v11만 둠 → 6채널 그룹 없음. 6채널 파일이 남아 있어도 쓰지 않음 (실행 15번: Validation 3.9090 / DEMAND 3.6367)
 SR = 16000
 MIN_LEN = 1600
 WEIGHTS = {"moss": 0.65, "frcrn": 0.10, "sepformer": 0.05, "m2_48k": 0.20}
 NFFT, HOP = 512, 128
+GRU_WEIGHT = 1.0                        # C9: weights/에 GRU 신경망 postnet_g1~g6만 둠 (실행 19번: Validation 3.9607 / DEMAND 3.6944). CNN만인 신경망이 함께 있으면 이 비율로 섞음
 
 
 class PostNet(torch.nn.Module):
-    """보정 신경망: (noisy, 모델 K개, 앙상블)의 로그 크기 cin=K+2채널 + 파일 평균 cin채널 + 주파수 위치 → 이득 0~2."""
-    def __init__(self, cin=6, ch=40, dils=((1, 1), (2, 1), (4, 2), (8, 4), (16, 8), (1, 1), (2, 2))):
+    """보정 신경망: (noisy, 모델 K개, 앙상블)의 로그 크기 cin=K+2채널 + 파일 평균 cin채널 + 주파수 위치 → 이득 0~2.
+    axis=None: 2D CNN만 (postnet_v2~v11) / "t": CNN 뒤에 시간 축 양방향 GRU를 잔차로 더함 /
+    "tf": 시간 축 GRU 뒤에 주파수 축 양방향 GRU를 한 번 더 (postnet_g*). axis는 가중치 이름(rnn, rnn2)에서 읽음."""
+    def __init__(self, cin=6, ch=40, dils=((1, 1), (2, 1), (4, 2), (8, 4), (16, 8), (1, 1), (2, 2)), axis=None, blocks=1, hid=None):
         super().__init__()
         nn = torch.nn
         self.fpos = nn.Parameter(torch.zeros(1, 1, NFFT // 2 + 1, 1))
@@ -63,11 +68,44 @@ class PostNet(torch.nn.Module):
             c = ch
         self.body = nn.Sequential(*layers)
         self.head = nn.Conv2d(ch, 1, 1)
+        self.axis, self.blocks = axis, blocks
+        hid = hid or ch // 2   # GRU 은닉 크기(방향마다). 2·hid가 ch와 다르면 Linear로 ch에 맞춰 더함
+        gru = lambda: nn.GRU(ch, hid, batch_first=True, bidirectional=True)
+        lin = lambda: nn.Linear(2 * hid, ch) if 2 * hid != ch else nn.Identity()
+        if axis in ("t", "tf"):
+            self.norm, self.rnn, self.proj = nn.LayerNorm(ch), gru(), lin()
+        if axis == "tf":
+            self.norm2, self.rnn2, self.proj2 = nn.LayerNorm(ch), gru(), lin()
+        if axis == "tf" and blocks == 2:   # 시간 → 주파수 묶음을 한 번 더
+            self.norm3, self.rnn3, self.proj3 = nn.LayerNorm(ch), gru(), lin()
+            self.norm4, self.rnn4, self.proj4 = nn.LayerNorm(ch), gru(), lin()
+
+    @staticmethod
+    def _time(h, norm, rnn, proj):
+        """주파수 칸마다 시간 축으로 양방향 GRU"""
+        B, C, Fq, T = h.shape
+        r, _ = rnn(norm(h.permute(0, 2, 3, 1).reshape(B * Fq, T, C)))
+        return proj(r).reshape(B, Fq, T, C).permute(0, 3, 1, 2)
+
+    @staticmethod
+    def _freq(h, norm, rnn, proj):
+        """프레임마다 주파수 축으로 양방향 GRU"""
+        B, C, Fq, T = h.shape
+        r, _ = rnn(norm(h.permute(0, 3, 2, 1).reshape(B * T, Fq, C)))
+        return proj(r).reshape(B, T, Fq, C).permute(0, 3, 2, 1)
 
     def forward(self, F):
         g = F.mean(-1, keepdim=True).expand_as(F)
         pos = self.fpos.expand(F.shape[0], 1, F.shape[2], F.shape[3])
-        return 2 * torch.sigmoid(self.head(self.body(torch.cat([F, g, pos], 1))))[:, 0]
+        h = self.body(torch.cat([F, g, pos], 1))
+        if self.axis in ("t", "tf"):
+            h = h + self._time(h, self.norm, self.rnn, self.proj)
+        if self.axis == "tf":
+            h = h + self._freq(h, self.norm2, self.rnn2, self.proj2)
+            if self.blocks == 2:
+                h = h + self._time(h, self.norm3, self.rnn3, self.proj3)
+                h = h + self._freq(h, self.norm4, self.rnn4, self.proj4)
+        return 2 * torch.sigmoid(self.head(h))[:, 0]
 
 
 def project(x, y):
@@ -178,20 +216,26 @@ class AttrDict(dict):
 
 
 def load_postnets(device):
-    """weights/postnet_*.pt 를 입력 채널 수(cin)별로 묶어서 불러옴. cin은 첫 층 가중치 모양에서 읽음."""
+    """weights/postnet_*.pt 를 묶어서 불러옴. 입력 채널 수(cin)·채널 수(ch)는 첫 층 가중치 모양에서, GRU 여부(axis)는 가중치 이름에서 읽음.
+    묶음 키: 6 (모델 4개 입력), 7 (모델 5개 입력, CNN만), "7g" (모델 5개 입력, GRU 포함)"""
     groups = {}
     for path in sorted(POSTNET_DIR.glob("postnet_*.pt")):
         state = torch.load(path, map_location=device, weights_only=True)
         cin = (state["body.0.weight"].shape[1] - 1) // 2
-        net = PostNet(cin=cin).to(device)
+        ch = state["body.0.weight"].shape[0]
+        axis = "tf" if "rnn2.weight_ih_l0" in state else ("t" if "rnn.weight_ih_l0" in state else None)
+        blocks = 2 if "rnn3.weight_ih_l0" in state else 1
+        hid = state["rnn.weight_hh_l0"].shape[1] if axis else None
+        net = PostNet(cin=cin, ch=ch, axis=axis, blocks=blocks, hid=hid).to(device)
         net.load_state_dict(state)
         net.eval()
-        groups.setdefault(cin, []).append(net)
+        key = cin if axis is None else f"{cin}g"
+        groups.setdefault(key, []).append(net)
     if not groups:
         raise SystemExit(f"보정 신경망 가중치가 없습니다: {POSTNET_DIR}/postnet_*.pt")
-    if not set(groups) <= {6, 7}:
-        raise SystemExit(f"알 수 없는 입력 채널 수: {sorted(groups)}")
-    print("보정 신경망 " + ", ".join(f"입력 {c}채널 {len(n)}개" for c, n in sorted(groups.items())), flush=True)
+    if not set(groups) <= {6, 7, "7g"}:
+        raise SystemExit(f"알 수 없는 보정 신경망 묶음: {sorted(map(str, groups))}")
+    print("보정 신경망 " + ", ".join(f"{k}: {len(n)}개" for k, n in sorted(groups.items(), key=lambda kv: str(kv[0]))), flush=True)
     return groups
 
 
@@ -201,13 +245,18 @@ def combine(w, p, groups, device):
     e4 = project(w, WEIGHTS["moss"] * moss + WEIGHTS["frcrn"] * p["frcrn"]
                  + WEIGHTS["sepformer"] * p["sepformer"] + WEIGHTS["m2_48k"] * p["m2_48k"])
     m4 = np.stack([moss, p["frcrn"], p["sepformer"], p["m2_48k"]])
-    ys = []
-    if 6 in groups:
-        ys.append(apply_postnets(groups[6], device, w, m4, e4))
-    if 7 in groups:
+    has7 = 7 in groups or "7g" in groups
+    y6 = apply_postnets(groups[6], device, w, m4, e4) if 6 in groups and (GROUP7_WEIGHT < 1 or not has7) else None
+    y7 = None
+    if has7:
         e5 = project(w, (1 - MP_RATIO) * e4 + MP_RATIO * p["mpsenet"])
-        ys.append(apply_postnets(groups[7], device, w, np.concatenate([m4, p["mpsenet"][None]]), e5))
-    return project(w, np.mean(ys, 0))
+        m5 = np.concatenate([m4, p["mpsenet"][None]])
+        yc = apply_postnets(groups[7], device, w, m5, e5) if 7 in groups else None
+        yg = apply_postnets(groups["7g"], device, w, m5, e5) if "7g" in groups else None
+        y7 = yg if yc is None else (yc if yg is None else GRU_WEIGHT * yg + (1 - GRU_WEIGHT) * yc)
+    if y6 is None or y7 is None:
+        return project(w, y7 if y6 is None else y6)
+    return project(w, GROUP7_WEIGHT * y7 + (1 - GROUP7_WEIGHT) * y6)
 
 
 def enhance_batch(waves, device, work):
